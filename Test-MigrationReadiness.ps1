@@ -232,13 +232,13 @@ function ConvertTo-YcMsError{
 # Area and state are reduced to [a-z0-9-] and [a-z].
 function New-YcMsBody{
     param([string]$Area,[string]$State,[string]$Err,[string]$Tag,[hashtable]$Id,[datetime]$UtcNow = [datetime]::UtcNow,
-          [string]$DeployId = '-',[int]$Seq = 0,[string]$Detail = $null,[string]$KitVersion = '')
+          [string]$DeployId = '-',[int]$Seq = 0,[string]$Detail = $null,[string]$KitVersion = '',[System.Collections.IDictionary]$Fields = $null)
     $a = ([string]$Area).ToLower() -replace '[^a-z0-9-]',''
     $s = ([string]$State).ToLower() -replace '[^a-z]',''
     $nm = $(if($Id.vmName){ [string]$Id.vmName } else { ([string]$Id.hostname).ToLower() })
     $h = New-YcEventHead -DeployId $DeployId -Type ('vm.' + $a + '.' + $s) -Seq $Seq -VmName $nm -VmUuid ([string]$Id.vmId) -Ip ([string]$Id.ip) `
                          -Kit 'payload' -KitVersion $KitVersion -Detail $(if($null -ne $Detail){ $Detail } else { $Err }) -UtcNow $UtcNow
-    return Join-YcEventHead -Head $h -Body ([ordered]@{
+    $o = Join-YcEventHead -Head $h -Body ([ordered]@{
         type        = ('vm.' + $a + '.' + $s)
         vmId        = [string]$Id.vmId
         hostname    = [string]$Id.hostname
@@ -248,6 +248,9 @@ function New-YcMsBody{
         lastUpdated = ($UtcNow.AddHours(4).ToString('yyyy-MM-dd HH:mm:ss') + ' +04')
         extra       = [string]$Tag
     })
+    # 2.5.3: licence results add their structured fields after the eight (billing)
+    if($Fields){ foreach($k in @($Fields.Keys)){ if(-not $o.Contains($k)){ $o[$k] = $Fields[$k] } } }
+    return $o
 }
 
 # Pure: which area a command reports as; '' = this command does not report.
@@ -283,6 +286,7 @@ function Get-YcMsState{
         if($Code -eq 7){ return 'waiting' }           # local server did not answer - stays on Microsoft
         return 'failed'
     }
+    if($Area -eq 'sql' -and $Code -eq 2 -and (Test-Path 'C:\Scripts\install-sql.reboot-required')){ return 'waiting' }   # 2.5.2: preflight refused on a pending reboot - the build restarts and runs it again (P16)
     if($Area -eq 'license' -and $Code -eq 3){ return 'waiting' }   # edition change staged - reboot, then activation (P8)
     if($Area -eq 'glpi'){
         if($Code -eq 0){ return 'registered' }
@@ -490,16 +494,29 @@ function Send-YcMilestone{
     try{
         if(-not $Area -or -not $State){ return }
         $c = Get-YcMsConfig
-        $agent = Test-YcAgentArea $Area
+        # 2.5.3: a licence result is billing - reported like an agent (once per result, ntfy always)
+        $lic = ($script:YcLicenceAreas -contains ([string]$Area).ToLower())
+        $agent = (Test-YcAgentArea $Area) -or $lic
         $final = (@('ok','failed','waiting') -contains (Get-YcHeadStatus $State))
         if(-not $Tag){ $Tag = Get-YcMsTag }
         if(-not $LogPath -and $script:YcLogFile){ $LogPath = [string]$script:YcLogFile }
-        $e = ConvertTo-YcMsError -Text $Err -Secrets @($c.erpSecret,$c.erpToken,$c.extraSecret,$c.ntfyToken,$env:GLPI_AGENT_PASSWORD)
+        $sec = @($c.erpSecret,$c.erpToken,$c.extraSecret,$c.ntfyToken,$env:GLPI_AGENT_PASSWORD)
+        if($lic){ $sec += @($script:ProductKey, (Get-YcBuildValue 'WinKey'), (Get-YcBuildValue 'SqlKey')) }   # never a full key, anywhere
+        $e = ConvertTo-YcMsError -Text $Err -Secrets $sec
         $d = $e
         if($agent -and $Area -eq 'acronis'){ $d = ConvertTo-YcMsError -Text ((@($e, (Get-YcAcronisDetail)) | Where-Object { $_ }) -join '; ') -Secrets @($c.erpSecret,$c.extraSecret,$c.ntfyToken) }
+        $lf = $null
+        if($lic -and $final){
+            $L = Get-YcLicenceResult -Area $Area -Reason ($e -replace '^exit \d+: ','')
+            $lf = $L.fields
+            # a script that says ok on a machine that is not licensed is not "LICENSED" - activation still pending
+            if((Get-YcHeadStatus $State) -eq 'ok' -and -not $lf['licensed']){ $State = 'waiting'; $L = Get-YcLicenceResult -Area $Area -Reason 'activation not confirmed yet' }
+            $d = ConvertTo-YcMsError -Text $L.line -Secrets $sec
+        }
         $did = Get-YcDeployId
         $kv = ''; if($Tag -match 'payload (\S+)'){ $kv = $Matches[1] }
-        $b = New-YcMsBody -Area $Area -State $State -Err $(if($agent){ $d } else { $e }) -Tag $Tag -Id (Get-YcMsIdentity) -DeployId $did -Seq (Get-YcNextSeq) -Detail $d -KitVersion $kv
+        $be = $(if($lic){ $(if((Get-YcHeadStatus $State) -eq 'ok'){ '' } else { $d }) } elseif($agent){ $d } else { $e })
+        $b = New-YcMsBody -Area $Area -State $State -Err $be -Tag $Tag -Id (Get-YcMsIdentity) -DeployId $did -Seq (Get-YcNextSeq) -Detail $d -KitVersion $kv -Fields $lf
         $toExtra = [bool]($c.extraUrl -and $c.extraSecret)
         $toErp   = [bool]($c.erpUrl -and ($c.erpSecret -or $c.erpToken))
         # an agent result counts as reported only when there is somewhere to report it to
@@ -521,7 +538,7 @@ function Send-YcMilestone{
         $rp = Send-YcMsReport -Json $json; if($rp){ $res += ('portal ' + $rp) }
         if($toNtfy){
             $msg = $null
-            if($agent){ $msg = New-YcAgentNtfy -Area $Area -State $State -Detail $d -DeployId $did -Host_ $b.hostname -VmId $b.vmId -Ip $b.ip -When (Get-YcAgentWhen) -Log $LogPath -By $Tag }
+            if($agent){ $msg = New-YcAgentNtfy -Area $Area -State $State -Detail $d -DeployId $did -Host_ $b.hostname -VmId $b.vmId -Ip $b.ip -When $(if($lic){ (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz') } else { Get-YcAgentWhen }) -Log $LogPath -By $Tag }
             $res += ('ntfy ' + (Send-YcMsNtfy -Url $c.ntfyUrl -Body $b -Log $LogPath -Token $c.ntfyToken -Message $msg))
         }
         Write-YcMsJournal -Body $b -Sent ((@($res) | ForEach-Object { ($_ -replace 'no answer','noanswer') -replace ' ',':' }) -join ',')
@@ -867,7 +884,10 @@ function New-YcAgentNtfy{
     $lines += ('vm       : ' + $VmId + '  ip ' + $Ip)
     if($Log){ $lines += ('log      : ' + $Log) }
     if($By){ $lines += ('by       : ' + $By) }
-    return @{ title = ($a.ToUpper() + ' ' + (Get-YcAgentWord $State) + ' Windows - ' + $Host_ + ' | ' + $DeployId); priority = $p; tags = ($tg + ',' + $a); text = ($lines -join "`n") }
+    $t = ($a.ToUpper() + ' ' + (Get-YcAgentWord $State) + ' Windows')
+    $ln = @{ license = 'WINDOWS'; sqllicense = 'SQL' }[$a]
+    if($ln){ $t = $ln + ' ' + $(switch($hs){ 'ok' { 'LICENSED' } 'failed' { 'LICENCE FAILED' } default { 'LICENCE WAITING' } }) }
+    return @{ title = ($t + ' - ' + $Host_ + ' | ' + $DeployId); priority = $p; tags = ($tg + ',' + $a); text = ($lines -join "`n") }
 }
 
 # Copy of a flat event to the cloud-init portal, for its stage table (GET /api/v1/deployments/<id>).
@@ -880,6 +900,107 @@ function Send-YcMsReport{
         if(-not ([string]$rj.url -match '^https://\S+$') -or -not [string]$rj.key){ return '' }
         return (Send-YcMsPost -Url ([string]$rj.url) -Headers @{ 'X-YC-Report-Key' = [string]$rj.key; 'X-YC-Channel' = 'win' } -Json $Json)
     }catch{ return 'no answer' }
+}
+
+# ------------------------------------------------------------------------------------
+# LICENCE RESULTS (lib 2.5.3, payload 2.47.19) - billing. activate-windows (area license) and
+# activate-sql (area sqllicense) report like an agent: once per result, ntfy always, the licence line
+# as detail and structured fields (licensed, keyLast5, win* / sql*). Only the LAST FIVE characters of a
+# key ever leave the machine.
+# ------------------------------------------------------------------------------------
+$script:YcLicenceAreas = @('license','sqllicense')
+$script:YcNoKeyText    = 'no key: store one in cloud-init portal Admin -> Settings -> Licence keys'
+
+# Pure: the last five characters of a key, never more ('' when there is no key).
+function Get-YcKeyLast5{
+    param([string]$Key)
+    $k = ([string]$Key -replace '[^A-Za-z0-9]','')
+    if($k.Length -lt 5){ return '' }
+    return $k.Substring($k.Length - 5).ToUpper()
+}
+
+# A value the win-builder wrote to yc-build.json ('' when there is none).
+function Get-YcBuildValue{
+    param([string]$Name,[string]$File = $script:YcBuildFile)
+    try{ if(Test-Path -LiteralPath $File){ return [string](((Get-Content -LiteralPath $File -Raw) | ConvertFrom-Json).$Name) } }catch{}
+    return ''
+}
+
+# Pure: Windows licence facts from what WMI / the registry say.
+function ConvertTo-YcWinLicenceFacts{
+    param([string]$Caption,[string]$EditionId,$LicenseStatus = $null,[string]$Description = '',[string]$PartialKey = '',$GraceMinutes = $null)
+    $os = (ConvertTo-YcOsName -Caption $Caption -EditionId $EditionId) -replace '^Microsoft ',''
+    $ver = $(if($os -match '(\d{4})'){ $Matches[1] } else { '' })
+    $ch = $(if($Description -match 'VOLUME_MAK'){ 'Volume:MAK' } elseif($Description -match 'VOLUME_KMSCLIENT'){ 'Volume:GVLK' }
+            elseif($Description -match 'TIMEBASED|EVAL'){ 'Retail:TB:Eval' } elseif($Description -match 'RETAIL'){ 'Retail' } elseif($Description -match 'OEM'){ 'OEM' } else { '' })
+    $names = @{ 0 = 'Unlicensed'; 1 = 'Licensed'; 2 = 'OOB grace'; 3 = 'OOT grace'; 4 = 'Non-genuine grace'; 5 = 'Notification'; 6 = 'Extended grace' }
+    $st = $(if($null -ne $LicenseStatus -and $names.ContainsKey([int]$LicenseStatus)){ $names[[int]$LicenseStatus] } else { 'unknown' })
+    $trial = (([string]$EditionId -match '(?i)eval') -or ($Description -match 'TIMEBASED|EVAL'))
+    $days = $null; if($trial -and $null -ne $GraceMinutes -and [int]$GraceMinutes -gt 0){ $days = [int][math]::Floor([int]$GraceMinutes / 1440) }
+    return [ordered]@{
+        licensed = (($st -eq 'Licensed') -and -not $trial); keyLast5 = (Get-YcKeyLast5 $PartialKey)
+        winVersion = $ver; winEdition = (($os -replace '^.*?\d{4}\s*(R2\s*)?','').Trim()); winEditionId = [string]$EditionId
+        winChannel = $ch; winStatus = $st; winTrial = $trial; winTrialDaysLeft = $days
+        osName = $os; graceMinutes = $GraceMinutes
+    }
+}
+
+# Pure: SQL licence facts from the instance's Setup key.
+function ConvertTo-YcSqlLicenceFacts{
+    param([string]$Instance,[string]$Edition,[string]$Version,[string]$KeyLast5 = '')
+    $maj = $(if($Version -match '^(\d+)\.'){ [int]$Matches[1] } else { 0 })
+    $yr = @{ 13 = '2016'; 14 = '2017'; 15 = '2019'; 16 = '2022'; 17 = '2025' }[$maj]
+    $ed = (([string]$Edition -replace '\s*\(64-bit\)','' -replace ':.*$','' -replace '\s*Edition','').Trim())
+    $trial = ($ed -match '(?i)evaluation')
+    return [ordered]@{
+        licensed = [bool]($ed -and -not $trial -and $ed -notmatch '(?i)express|developer'); keyLast5 = [string]$KeyLast5
+        sqlVersion = [string]$yr; sqlEdition = $ed; sqlInstance = [string]$Instance; sqlTrial = $trial; sqlTrialDaysLeft = $null
+    }
+}
+
+# Pure: the licence line - the same words as the OK BUILD hand-over.
+function Get-YcLicenceLine{
+    param([string]$Area,[System.Collections.IDictionary]$F,[string]$Reason = '')
+    $k = $(if($F['keyLast5']){ ', key ...' + $F['keyLast5'] } else { '' })
+    if($Area -eq 'license'){
+        if($F['licensed']){ return ('licensed, ' + $F['osName'] + ' (' + $F['winEditionId'] + '), ' + $F['winChannel'] + ', activated' + $k) }
+        $st = [string]$F['winStatus']
+        if($F['winTrial']){ $st = 'Evaluation' + $(if($null -ne $F['winTrialDaysLeft']){ ', ' + $F['winTrialDaysLeft'] + ' days left' } else { '' }) }
+        elseif($st -ne 'Licensed' -and [int]$F['graceMinutes'] -gt 0){ $st += ' / grace until ' + (Get-Date).AddMinutes([int]$F['graceMinutes']).ToString('yyyy-MM-dd') }
+        return ('NOT LICENSED - ' + $st + $(if($Reason){ ' - ' + $Reason } else { '' }) + $k)
+    }
+    if($F['licensed']){ return ('licensed, SQL Server ' + $F['sqlVersion'] + ' ' + $F['sqlEdition'] + $k) }
+    return ('NOT LICENSED - ' + $(if($Reason){ $Reason } elseif($F['sqlEdition']){ 'still ' + $F['sqlEdition'] } else { 'no SQL Server instance found' }) + $k)
+}
+
+# What this machine's licence is now, for a licence event: @{ fields; line }. The key's last five come
+# from Windows itself (Windows) or the key the run / the builder was given (SQL) - never more.
+function Get-YcLicenceResult{
+    param([string]$Area,[string]$Reason = '')
+    if($Area -eq 'license'){
+        $cap = ''; $ed = ''; $p = $null
+        try{ $cap = [string](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption }catch{}
+        try{ $ed = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction Stop).EditionID }catch{}
+        try{ $p = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" -ErrorAction Stop | Select-Object -First 1 }catch{}
+        $pk = $(if($p){ [string]$p.PartialProductKey } else { Get-YcBuildValue 'WinKey' })
+        $f = ConvertTo-YcWinLicenceFacts -Caption $cap -EditionId $ed -LicenseStatus $(if($p){ $p.LicenseStatus } else { $null }) `
+                                         -Description $(if($p){ [string]$p.Description } else { '' }) -PartialKey $pk -GraceMinutes $(if($p){ $p.GracePeriodRemaining } else { $null })
+    }else{
+        $inst = [string]$script:InstanceName; if(-not $inst){ $inst = Get-YcBuildValue 'InstanceName' }; if(-not $inst){ $inst = 'MSSQLSERVER' }
+        $edn = ''; $ver = ''
+        try{
+            $r = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server'
+            $id = [string](Get-ItemProperty ($r + '\Instance Names\SQL') -Name $inst -ErrorAction Stop).$inst
+            $su = Get-ItemProperty ($r + '\' + $id + '\Setup') -ErrorAction Stop
+            $edn = [string]$su.Edition; $ver = [string]$su.Version
+        }catch{}
+        $key = $(if($script:YcTag -eq 'activate-sql' -and $script:ProductKey){ [string]$script:ProductKey } else { Get-YcBuildValue 'SqlKey' })
+        $f = ConvertTo-YcSqlLicenceFacts -Instance $inst -Edition $edn -Version $ver -KeyLast5 (Get-YcKeyLast5 $key)
+    }
+    if(-not $f['keyLast5'] -and -not $Reason -and -not $f['licensed']){ $Reason = $script:YcNoKeyText }
+    $line = Get-YcLicenceLine -Area $Area -F $f -Reason $Reason
+    $o = [ordered]@{}; foreach($k in @($f.Keys)){ if(@('osName','graceMinutes') -notcontains $k){ $o[$k] = $f[$k] } }
+    return @{ fields = $o; line = $line }
 }
 # --- end of the copied block ---------------------------------------------------------------------
 

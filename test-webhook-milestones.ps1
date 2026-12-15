@@ -148,7 +148,7 @@ T 'glpi-join is in the catalogue and has a .cmd'        ((Test-Path (Join-Path $
 T 'Stop-YcLog sends the run milestone, not on the unclean path' ($lib -match 'if\(-not \$Unclean\)\{ try\{ \[void\]\(Send-YcRunMilestone -Code \$Code\) \}catch\{\} \}')
 T 'Start-YcLog records the caller''s SWITCHES (2.5.1)'  ($lib -match '\$script:YcBoundNames = @\(\$bp\.Keys \| Where-Object \{ \$bp\[\$_\] -is \[System\.Management\.Automation\.SwitchParameter\]')
 T 'Exit-Yc keeps its message as the reason'             ($lib -match 'if\(\$Code -ne 0 -and \$Message\)\{ \$script:YcLastMessage = \$Message \}')
-T 'library version is 2.5.1'                            ($lib -match "\`$script:YcLibVersion\s+= '2\.5\.1'")
+T 'library version is 2.5.3'                            ($lib -match "\`$script:YcLibVersion\s+= '2\.5\.3'")
 # --- 2.5.0 (payload 2.47.9): reasons, waiting, last result, safe journal, deployment link ------------
 T 'Write-YcLog keeps the FIRST error of the run (P1)'   ($lib -match 'if\(-not \$script:YcFirstError\)\{ \$script:YcFirstError = \$safe \}')
 T 'Start-YcLog resets the first error'                  ($lib -match "\`$script:YcFirstError  = ''")
@@ -204,6 +204,55 @@ if ($m.Success) {
   $got = & (Join-Path $tmp 'cmd.ps1') -Version 2019
   T 'a -Version VALUE is not a read-only run (install-sql -Version 2019)' ([string]$got -eq '') ([string]$got)
   Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+
+# --- 2.5.3 (payload 2.47.19): licence results - billing (HANDOFF licence-events-20261215 P1-P4) ----------
+# built at run time so no key-shaped literal sits in the public repo (scan-secrets)
+$fullW = (@('AAAAA','BBBBB','CCCCC','DDDDD','ABCDE') -join '-'); $fullS = (@('SQLAA','SQLBB','SQLCC','SQLDD','ZX9W2') -join '-')
+T 'key: last five, never more'                          ((Get-YcKeyLast5 $fullW) -eq 'ABCDE' -and (Get-YcKeyLast5 'ab') -eq '' -and (Get-YcKeyLast5 '') -eq '')
+$wf = ConvertTo-YcWinLicenceFacts -Caption 'Microsoft Windows Server 2022 Standard Evaluation' -EditionId 'ServerStandard' -LicenseStatus 1 -Description 'Windows(R) Operating System, VOLUME_MAK channel' -PartialKey 'ABCDE'
+T 'windows facts: licensed on Licensed + MAK, edition read from EditionID' ($wf.licensed -eq $true -and $wf.winVersion -eq '2022' -and $wf.winEdition -eq 'Standard' -and $wf.winEditionId -eq 'ServerStandard' -and $wf.winChannel -eq 'Volume:MAK' -and $wf.winStatus -eq 'Licensed' -and $wf.winTrial -eq $false -and $null -eq $wf.winTrialDaysLeft)
+T 'windows line: ok'                                    ((Get-YcLicenceLine -Area 'license' -F $wf) -eq 'licensed, Windows Server 2022 Standard (ServerStandard), Volume:MAK, activated, key ...ABCDE') (Get-YcLicenceLine -Area 'license' -F $wf)
+$we = ConvertTo-YcWinLicenceFacts -Caption 'Microsoft Windows Server 2022 Standard Evaluation' -EditionId 'ServerStandardEval' -LicenseStatus 1 -Description 'Windows(R) Operating System, TIMEBASED_EVAL channel' -PartialKey 'W8JDY' -GraceMinutes 259200
+T 'windows facts: an Evaluation is never licensed'      ($we.licensed -eq $false -and $we.winTrial -eq $true -and $we.winTrialDaysLeft -eq 180 -and $we.winChannel -eq 'Retail:TB:Eval')
+T 'windows line: not licensed + reason + key'           ((Get-YcLicenceLine -Area 'license' -F $we -Reason 'activation error 0xC004F074') -eq 'NOT LICENSED - Evaluation, 180 days left - activation error 0xC004F074, key ...W8JDY')
+$wn = ConvertTo-YcWinLicenceFacts -Caption 'Microsoft Windows Server 2022 Standard' -EditionId 'ServerStandard' -LicenseStatus 5 -Description 'VOLUME_KMSCLIENT channel' -PartialKey 'VDYBN'
+T 'windows line: notification'                          ((Get-YcLicenceLine -Area 'license' -F $wn -Reason $script:YcNoKeyText) -eq ('NOT LICENSED - Notification - ' + $script:YcNoKeyText + ', key ...VDYBN'))
+T 'P3: the no-key text points at the portal'            ($script:YcNoKeyText -eq 'no key: store one in cloud-init portal Admin -> Settings -> Licence keys')
+$sf = ConvertTo-YcSqlLicenceFacts -Instance 'MSSQLSERVER' -Edition 'Standard Edition (64-bit)' -Version '16.0.1000.6' -KeyLast5 (Get-YcKeyLast5 $fullS)
+T 'sql facts: version, edition, instance, licensed'     ($sf.licensed -eq $true -and $sf.sqlVersion -eq '2022' -and $sf.sqlEdition -eq 'Standard' -and $sf.sqlInstance -eq 'MSSQLSERVER' -and $sf.sqlTrial -eq $false -and $sf.keyLast5 -eq 'ZX9W2')
+T 'sql line: ok'                                        ((Get-YcLicenceLine -Area 'sqllicense' -F $sf) -eq 'licensed, SQL Server 2022 Standard, key ...ZX9W2')
+$se = ConvertTo-YcSqlLicenceFacts -Instance 'MSSQLSERVER' -Edition 'Enterprise Evaluation Edition (64-bit)' -Version '15.0.4430.1'
+T 'sql: Evaluation is not licensed'                     ($se.licensed -eq $false -and $se.sqlTrial -eq $true -and $se.sqlVersion -eq '2019' -and (Get-YcLicenceLine -Area 'sqllicense' -F $se) -eq 'NOT LICENSED - still Enterprise Evaluation')
+$lb = New-YcMsBody -Area 'license' -State 'ok' -Err '' -Tag 'activate-windows payload 2.47.19' -Id $id -DeployId 'YCD-20261215-000001' -Seq 4 -Detail 'licensed, ...' -Fields $wf
+T 'body: licence fields after the eight'                ((@($lb.Keys) -join ',') -match ',lastUpdated,extra,licensed,keyLast5,winVersion,winEdition,winEditionId,winChannel,winStatus,winTrial,winTrialDaysLeft' -and $lb.licensed -eq $true -and $lb.keyLast5.Length -eq 5) (@($lb.Keys) -join ',')
+T 'body: no licence fields on other areas'              (-not (New-YcMsBody -Area 'acronis' -State 'ok' -Err '' -Tag 't' -Id $id).Contains('licensed'))
+T 'ntfy: WINDOWS LICENSED / SQL LICENCE FAILED / WAITING titles' ((New-YcAgentNtfy -Area 'license' -State 'ok' -DeployId 'YCD-20261215-000001' -Host_ 'H').title -eq 'WINDOWS LICENSED - H | YCD-20261215-000001' -and (New-YcAgentNtfy -Area 'sqllicense' -State 'failed' -DeployId '-' -Host_ 'H').title -eq 'SQL LICENCE FAILED - H | -' -and (New-YcAgentNtfy -Area 'license' -State 'waiting' -DeployId '-' -Host_ 'H').title -eq 'WINDOWS LICENCE WAITING - H | -')
+# the whole sender, offline: ntfy once per result, and the full key nowhere in the journal
+$lt = Join-Path ([IO.Path]::GetTempPath()) ('yclic-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $lt | Out-Null
+$saved = @{ j = $script:YcJournalFile; a = $script:YcAgentDir; b = $script:YcBuildFile; s = $script:YcSeqFile }
+try {
+  $script:YcJournalFile = Join-Path $lt 'yc-milestones.log'; $script:YcAgentDir = Join-Path $lt 'agents'; $script:YcSeqFile = Join-Path $lt 'seq.txt'
+  $script:YcBuildFile = Join-Path $lt 'yc-build.json'; Set-Content -LiteralPath $script:YcBuildFile -Value ('{"DeployId":"YCD-20261215-000001","WinKey":"' + $fullW + '","SqlKey":"' + $fullS + '"}') -Encoding ascii
+  $script:ProductKey = $fullW; $script:YcMsId = $id
+  function Get-YcMsConfig { [pscustomobject]@{ erpUrl = ''; erpSecret = ''; erpToken = ''; extraUrl = ''; extraSecret = ''; ntfyUrl = 'https://ntfy.invalid/t'; ntfyToken = '' } }
+  $script:ntfySent = @()
+  function Send-YcMsNtfy { param($Url, $Body, $Log, $Token, $Message) $script:ntfySent += $Message.title; return '200' }
+  function Send-YcMsReport { param($Json) return '' }
+  function Get-YcLicenceResult { param($Area, $Reason) @{ fields = [ordered]@{ licensed = $true; keyLast5 = 'ABCDE'; winEdition = 'Standard' }; line = ('licensed, Windows Server 2022 Standard (ServerStandard), Volume:MAK, activated, key ...ABCDE') } }
+  Send-YcMilestone -Area 'license' -State 'ok' -Err ('ProductKey ' + $fullW + ' used')
+  Send-YcMilestone -Area 'license' -State 'ok' -Err ''
+  T 'ntfy: one message per licence result (a re-run with the same result sends nothing)' ($script:ntfySent.Count -eq 1 -and $script:ntfySent[0] -like 'WINDOWS LICENSED - *') ($script:ntfySent -join '; ')
+  Send-YcMilestone -Area 'license' -State 'failed' -Err 'exit 4: activation error'
+  T 'ntfy: a changed result is sent'                    ($script:ntfySent.Count -eq 2)
+  $jt = [IO.File]::ReadAllText($script:YcJournalFile)
+  T 'journal: carries the licence line'                 ($jt -match 'key \.\.\.ABCDE')
+  T 'journal: the full key appears NOWHERE'             (-not $jt.Contains($fullW) -and -not $jt.Contains($fullS) -and -not $jt.Contains('AAAAA-BBBBB'))
+} finally {
+  $script:YcJournalFile = $saved.j; $script:YcAgentDir = $saved.a; $script:YcBuildFile = $saved.b; $script:YcSeqFile = $saved.s; $script:ProductKey = $null; $script:YcMsId = $null
+  Remove-Item -LiteralPath $lt -Recurse -Force -ErrorAction SilentlyContinue
+  . ([scriptblock]::Create($block))   # the real functions back for the tests below
 }
 
 # --- a real POST, as the receiver sees it ---------------------------------------------------------

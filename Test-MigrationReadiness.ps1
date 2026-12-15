@@ -507,10 +507,10 @@ function Send-YcMilestone{
         if($agent -and $Area -eq 'acronis'){ $d = ConvertTo-YcMsError -Text ((@($e, (Get-YcAcronisDetail)) | Where-Object { $_ }) -join '; ') -Secrets @($c.erpSecret,$c.extraSecret,$c.ntfyToken) }
         $lf = $null
         if($lic -and $final){
-            $L = Get-YcLicenceResult -Area $Area -Reason ($e -replace '^exit \d+: ','')
+            $L = Get-YcLicenceResult -Area $Area -State $State -Reason ($e -replace '^exit \d+: ','')
             $lf = $L.fields
             # a script that says ok on a machine that is not licensed is not "LICENSED" - activation still pending
-            if((Get-YcHeadStatus $State) -eq 'ok' -and -not $lf['licensed']){ $State = 'waiting'; $L = Get-YcLicenceResult -Area $Area -Reason 'activation not confirmed yet' }
+            if($State -eq 'ok' -and -not $lf['licensed']){ $State = 'waiting'; $L = Get-YcLicenceResult -Area $Area -State $State -Reason 'activation not confirmed yet'; $lf = $L.fields }
             $d = ConvertTo-YcMsError -Text $L.line -Secrets $sec
         }
         $did = Get-YcDeployId
@@ -520,7 +520,8 @@ function Send-YcMilestone{
         $toExtra = [bool]($c.extraUrl -and $c.extraSecret)
         $toErp   = [bool]($c.erpUrl -and ($c.erpSecret -or $c.erpToken))
         # an agent result counts as reported only when there is somewhere to report it to
-        if($agent -and $final -and ($toExtra -or $toErp -or $c.ntfyUrl) -and -not (Test-YcAgentChanged -Area $Area -State $State)){
+        $rk = $(if($lf){ (([string]$State).ToLower() + '|' + $lf['keyLast5'] + '|' + $lf['keySource']) } else { '' })
+        if($agent -and $final -and ($toExtra -or $toErp -or $c.ntfyUrl) -and -not (Test-YcAgentChanged -Area $Area -State $State -Result $rk)){
             Write-YcMsJournal -Body $b -Sent 'unchanged'
             return
         }
@@ -737,6 +738,7 @@ function Get-YcHeadStatus{
     if(@('failed','error','cancelled') -contains $s){ return 'failed' }
     if(@('waiting','waitforhuman') -contains $s){ return 'waiting' }
     if(@('started','run','start') -contains $s){ return 'started' }
+    if(@('trial','free') -contains $s){ return 'ok' }      # 2.5.4: a licence step that ended on trial / a free edition, as asked
     if($s -eq 'skipped'){ return 'skipped' }
     return 'running'
 }
@@ -790,9 +792,10 @@ function Test-YcAgentArea{
 # not the wording, so a retry that fails again, or a second reporter (builder task + join.ps1)
 # with the same answer, sends nothing. Records the new result unless -Peek.
 function Test-YcAgentChanged{
-    param([string]$Area,[string]$State,[string]$Dir = $script:YcAgentDir,[switch]$Peek)
+    param([string]$Area,[string]$State,[string]$Dir = $script:YcAgentDir,[switch]$Peek,[string]$Result = '')
     $r = Get-YcHeadStatus $State
     if(@('ok','failed','waiting') -notcontains $r){ return $true }
+    if($Result){ $r = $Result }   # 2.5.4: a licence result is state + key + source - a key swap is news
     $f = Join-Path $Dir (([string]$Area).ToLower() + '.sent')
     $prev = ''
     try{ if(Test-Path -LiteralPath $f){ $prev = ([string](Get-Content -LiteralPath $f -Raw)).Trim() } }catch{}
@@ -886,7 +889,7 @@ function New-YcAgentNtfy{
     if($By){ $lines += ('by       : ' + $By) }
     $t = ($a.ToUpper() + ' ' + (Get-YcAgentWord $State) + ' Windows')
     $ln = @{ license = 'WINDOWS'; sqllicense = 'SQL' }[$a]
-    if($ln){ $t = $ln + ' ' + $(switch($hs){ 'ok' { 'LICENSED' } 'failed' { 'LICENCE FAILED' } default { 'LICENCE WAITING' } }) }
+    if($ln){ $t = $ln + ' ' + $(switch(([string]$State).ToLower()){ 'trial' { 'TRIAL' } 'free' { 'FREE EDITION' } default { switch($hs){ 'ok' { 'LICENSED' } 'failed' { 'LICENCE FAILED' } default { 'LICENCE WAITING' } } } }) }
     return @{ title = ($t + ' - ' + $Host_ + ' | ' + $DeployId); priority = $p; tags = ($tg + ',' + $a); text = ($lines -join "`n") }
 }
 
@@ -958,10 +961,33 @@ function ConvertTo-YcSqlLicenceFacts{
     }
 }
 
-# Pure: the licence line - the same words as the OK BUILD hand-over.
+# Pure: whose key is in use (2.5.4). yallacloud = from the cloud-init portal's licence key store,
+# customkey = a key the customer gave (at render, or later by hand), none = no key / trial / free edition,
+# unknown = not a portal-built VM, so nobody can say. The builder records the source in yc-build.json
+# (WinKeySource / SqlKeySource); a key in use that is not the one the build was given is a customkey.
+function Get-YcKeySource{
+    param([string]$InUse,[string]$BuildKeyLast5 = '',[string]$BuildSource = '',[bool]$PortalBuilt = $false)
+    if(-not $InUse){ return 'none' }
+    if($BuildKeyLast5 -and $InUse -eq $BuildKeyLast5){
+        if($BuildSource -match '(?i)custom|user|byol'){ return 'customkey' }
+        if($BuildSource -match '(?i)yallacloud|store|portal'){ return 'yallacloud' }
+        return 'unknown'
+    }
+    if($PortalBuilt){ return 'customkey' }
+    return 'unknown'
+}
+
+# Pure: the licence line - the same words as the OK BUILD hand-over. -State trial / free = the profile
+# asked for no licence (WIN-TRIAL, SQL-EVAL, SQL Express).
 function Get-YcLicenceLine{
-    param([string]$Area,[System.Collections.IDictionary]$F,[string]$Reason = '')
-    $k = $(if($F['keyLast5']){ ', key ...' + $F['keyLast5'] } else { '' })
+    param([string]$Area,[System.Collections.IDictionary]$F,[string]$Reason = '',[string]$State = '')
+    $src = @{ customkey = ' (custom key)'; yallacloud = ' (YallaCloud key)' }[[string]$F['keySource']]
+    $k = $(if($F['keyLast5']){ ', key ...' + $F['keyLast5'] + $src } else { '' })
+    if($State -eq 'free'){ return ('free, SQL Server ' + $F['sqlVersion'] + ' ' + $F['sqlEdition'] + ' - no licence needed') }
+    if($State -eq 'trial'){
+        if($Area -eq 'license'){ return ('trial, ' + $F['osName'] + ' (' + $F['winEditionId'] + '), ' + $F['winChannel'] + $(if($null -ne $F['winTrialDaysLeft']){ ', ' + $F['winTrialDaysLeft'] + ' days left' } else { '' }) + $(if($F['keyLast5']){ ', key ...' + $F['keyLast5'] } else { '' })) }
+        return ('trial, SQL Server ' + $F['sqlVersion'] + ' ' + $F['sqlEdition'] + ' - not licensed by profile')
+    }
     if($Area -eq 'license'){
         if($F['licensed']){ return ('licensed, ' + $F['osName'] + ' (' + $F['winEditionId'] + '), ' + $F['winChannel'] + ', activated' + $k) }
         $st = [string]$F['winStatus']
@@ -976,7 +1002,8 @@ function Get-YcLicenceLine{
 # What this machine's licence is now, for a licence event: @{ fields; line }. The key's last five come
 # from Windows itself (Windows) or the key the run / the builder was given (SQL) - never more.
 function Get-YcLicenceResult{
-    param([string]$Area,[string]$Reason = '')
+    param([string]$Area,[string]$Reason = '',[string]$State = '')
+    $portal = [bool](Get-YcBuildValue 'DeployId')
     if($Area -eq 'license'){
         $cap = ''; $ed = ''; $p = $null
         try{ $cap = [string](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption }catch{}
@@ -985,6 +1012,8 @@ function Get-YcLicenceResult{
         $pk = $(if($p){ [string]$p.PartialProductKey } else { Get-YcBuildValue 'WinKey' })
         $f = ConvertTo-YcWinLicenceFacts -Caption $cap -EditionId $ed -LicenseStatus $(if($p){ $p.LicenseStatus } else { $null }) `
                                          -Description $(if($p){ [string]$p.Description } else { '' }) -PartialKey $pk -GraceMinutes $(if($p){ $p.GracePeriodRemaining } else { $null })
+        $f['keySource'] = $(if($f['winTrial'] -or @('trial','free') -contains $State){ 'none' } else {
+                            Get-YcKeySource -InUse $f['keyLast5'] -BuildKeyLast5 (Get-YcKeyLast5 (Get-YcBuildValue 'WinKey')) -BuildSource (Get-YcBuildValue 'WinKeySource') -PortalBuilt $portal })
     }else{
         $inst = [string]$script:InstanceName; if(-not $inst){ $inst = Get-YcBuildValue 'InstanceName' }; if(-not $inst){ $inst = 'MSSQLSERVER' }
         $edn = ''; $ver = ''
@@ -996,9 +1025,11 @@ function Get-YcLicenceResult{
         }catch{}
         $key = $(if($script:YcTag -eq 'activate-sql' -and $script:ProductKey){ [string]$script:ProductKey } else { Get-YcBuildValue 'SqlKey' })
         $f = ConvertTo-YcSqlLicenceFacts -Instance $inst -Edition $edn -Version $ver -KeyLast5 (Get-YcKeyLast5 $key)
+        $f['keySource'] = $(if(@('trial','free') -contains $State){ 'none' } else {
+                            Get-YcKeySource -InUse $f['keyLast5'] -BuildKeyLast5 (Get-YcKeyLast5 (Get-YcBuildValue 'SqlKey')) -BuildSource (Get-YcBuildValue 'SqlKeySource') -PortalBuilt $portal })
     }
-    if(-not $f['keyLast5'] -and -not $Reason -and -not $f['licensed']){ $Reason = $script:YcNoKeyText }
-    $line = Get-YcLicenceLine -Area $Area -F $f -Reason $Reason
+    if(-not $f['keyLast5'] -and -not $Reason -and -not $f['licensed'] -and @('trial','free') -notcontains $State){ $Reason = $script:YcNoKeyText }
+    $line = Get-YcLicenceLine -Area $Area -F $f -Reason $Reason -State $State
     $o = [ordered]@{}; foreach($k in @($f.Keys)){ if(@('osName','graceMinutes') -notcontains $k){ $o[$k] = $f[$k] } }
     return @{ fields = $o; line = $line }
 }

@@ -100,7 +100,7 @@ T 'ntfy: ok is priority 3'                            ((New-YcMsNtfy -Body (New-
 # --- 2.47.7: agents send one final status, only when it changed -----------------------------------
 T 'agent areas: salt glpi acronis wsus'                ((Test-YcAgentArea 'salt') -and (Test-YcAgentArea 'glpi') -and (Test-YcAgentArea 'acronis') -and (Test-YcAgentArea 'wsus') -and -not (Test-YcAgentArea 'sql'))
 T 'send: agents go to ntfy on a final result, in the agent format' ($block -match "if\(\`$agent -and \`$Ntfy -eq 'auto'\)\{ \`$mode = \`$\(if\(\`$final\)\{ 'always' \} else \{ 'never' \}\) \}" -and $block -match 'New-YcAgentNtfy -Area \$Area')
-T 'send: an unchanged agent result is journalled, not sent' ($block -match "Test-YcAgentChanged -Area \`$Area -State \`$State\)\)\{\s+Write-YcMsJournal -Body \`$b -Sent 'unchanged'\s+return")
+T 'send: an unchanged agent result is journalled, not sent' ($block -match "Test-YcAgentChanged -Area \`$Area -State \`$State -Result \`$rk\)\)\{\s+Write-YcMsJournal -Body \`$b -Sent 'unchanged'\s+return")
 T 'send: a copy to the portal stage table'             ($block -match 'Send-YcMsReport -Json \$json')
 
 # --- adopt and pre-migration mappings -------------------------------------------------------------
@@ -148,7 +148,7 @@ T 'glpi-join is in the catalogue and has a .cmd'        ((Test-Path (Join-Path $
 T 'Stop-YcLog sends the run milestone, not on the unclean path' ($lib -match 'if\(-not \$Unclean\)\{ try\{ \[void\]\(Send-YcRunMilestone -Code \$Code\) \}catch\{\} \}')
 T 'Start-YcLog records the caller''s SWITCHES (2.5.1)'  ($lib -match '\$script:YcBoundNames = @\(\$bp\.Keys \| Where-Object \{ \$bp\[\$_\] -is \[System\.Management\.Automation\.SwitchParameter\]')
 T 'Exit-Yc keeps its message as the reason'             ($lib -match 'if\(\$Code -ne 0 -and \$Message\)\{ \$script:YcLastMessage = \$Message \}')
-T 'library version is 2.5.3'                            ($lib -match "\`$script:YcLibVersion\s+= '2\.5\.3'")
+T 'library version is 2.5.4'                            ($lib -match "\`$script:YcLibVersion\s+= '2\.5\.4'")
 # --- 2.5.0 (payload 2.47.9): reasons, waiting, last result, safe journal, deployment link ------------
 T 'Write-YcLog keeps the FIRST error of the run (P1)'   ($lib -match 'if\(-not \$script:YcFirstError\)\{ \$script:YcFirstError = \$safe \}')
 T 'Start-YcLog resets the first error'                  ($lib -match "\`$script:YcFirstError  = ''")
@@ -228,6 +228,21 @@ $lb = New-YcMsBody -Area 'license' -State 'ok' -Err '' -Tag 'activate-windows pa
 T 'body: licence fields after the eight'                ((@($lb.Keys) -join ',') -match ',lastUpdated,extra,licensed,keyLast5,winVersion,winEdition,winEditionId,winChannel,winStatus,winTrial,winTrialDaysLeft' -and $lb.licensed -eq $true -and $lb.keyLast5.Length -eq 5) (@($lb.Keys) -join ',')
 T 'body: no licence fields on other areas'              (-not (New-YcMsBody -Area 'acronis' -State 'ok' -Err '' -Tag 't' -Id $id).Contains('licensed'))
 T 'ntfy: WINDOWS LICENSED / SQL LICENCE FAILED / WAITING titles' ((New-YcAgentNtfy -Area 'license' -State 'ok' -DeployId 'YCD-20261215-000001' -Host_ 'H').title -eq 'WINDOWS LICENSED - H | YCD-20261215-000001' -and (New-YcAgentNtfy -Area 'sqllicense' -State 'failed' -DeployId '-' -Host_ 'H').title -eq 'SQL LICENCE FAILED - H | -' -and (New-YcAgentNtfy -Area 'license' -State 'waiting' -DeployId '-' -Host_ 'H').title -eq 'WINDOWS LICENCE WAITING - H | -')
+# --- 2.5.4 (payload 2.47.20): trial, custom key, YallaCloud key - all three on webhook and ntfy ---------
+T 'key source: the portal store key'                    ((Get-YcKeySource -InUse 'ABCDE' -BuildKeyLast5 'ABCDE' -BuildSource 'yallacloud' -PortalBuilt $true) -eq 'yallacloud')
+T 'key source: a key typed in at render'                ((Get-YcKeySource -InUse 'ABCDE' -BuildKeyLast5 'ABCDE' -BuildSource 'customkey' -PortalBuilt $true) -eq 'customkey')
+T 'key source: a different key later on a portal VM'    ((Get-YcKeySource -InUse 'KLMNO' -BuildKeyLast5 'ABCDE' -BuildSource 'yallacloud' -PortalBuilt $true) -eq 'customkey')
+T 'key source: no key = none; not a portal VM = unknown' ((Get-YcKeySource -InUse '' -PortalBuilt $true) -eq 'none' -and (Get-YcKeySource -InUse 'ABCDE') -eq 'unknown')
+T 'key source: builder without a source = unknown'      ((Get-YcKeySource -InUse 'ABCDE' -BuildKeyLast5 'ABCDE' -BuildSource '' -PortalBuilt $true) -eq 'unknown')
+$wfC = [ordered]@{}; foreach ($k in $wf.Keys) { $wfC[$k] = $wf[$k] }; $wfC['keySource'] = 'customkey'
+T 'line: a licensed custom key says so'                 ((Get-YcLicenceLine -Area 'license' -F $wfC) -eq 'licensed, Windows Server 2022 Standard (ServerStandard), Volume:MAK, activated, key ...ABCDE (custom key)')
+T 'line: Windows trial with days left'                  ((Get-YcLicenceLine -Area 'license' -F $we -State 'trial') -eq 'trial, Windows Server 2022 Standard Evaluation (ServerStandardEval), Retail:TB:Eval, 180 days left, key ...W8JDY') (Get-YcLicenceLine -Area 'license' -F $we -State 'trial')
+T 'line: SQL evaluation by profile'                     ((Get-YcLicenceLine -Area 'sqllicense' -F $se -State 'trial') -eq 'trial, SQL Server 2019 Enterprise Evaluation - not licensed by profile')
+$sx = ConvertTo-YcSqlLicenceFacts -Instance 'SQLEXPRESS' -Edition 'Express Edition (64-bit)' -Version '16.0.1000.6'
+T 'line: SQL Express is free'                           ($sx.licensed -eq $false -and (Get-YcLicenceLine -Area 'sqllicense' -F $sx -State 'free') -eq 'free, SQL Server 2022 Express - no licence needed')
+T 'head status: trial and free are a finished step'     ((Get-YcHeadStatus 'trial') -eq 'ok' -and (Get-YcHeadStatus 'free') -eq 'ok')
+T 'ntfy: WINDOWS TRIAL / SQL TRIAL / SQL FREE EDITION'  ((New-YcAgentNtfy -Area 'license' -State 'trial' -DeployId '-' -Host_ 'H').title -eq 'WINDOWS TRIAL - H | -' -and (New-YcAgentNtfy -Area 'sqllicense' -State 'trial' -DeployId '-' -Host_ 'H').title -eq 'SQL TRIAL - H | -' -and (New-YcAgentNtfy -Area 'sqllicense' -State 'free' -DeployId '-' -Host_ 'H').title -eq 'SQL FREE EDITION - H | -')
+T 'agent dedupe: a result string is compared as given'  ((Test-YcAgentChanged -Area 'license' -State 'ok' -Result 'ok|ABCDE|yallacloud' -Dir ([IO.Path]::GetTempPath()) -Peek))
 # the whole sender, offline: ntfy once per result, and the full key nowhere in the journal
 $lt = Join-Path ([IO.Path]::GetTempPath()) ('yclic-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $lt | Out-Null
@@ -240,12 +255,19 @@ try {
   $script:ntfySent = @()
   function Send-YcMsNtfy { param($Url, $Body, $Log, $Token, $Message) $script:ntfySent += $Message.title; return '200' }
   function Send-YcMsReport { param($Json) return '' }
-  function Get-YcLicenceResult { param($Area, $Reason) @{ fields = [ordered]@{ licensed = $true; keyLast5 = 'ABCDE'; winEdition = 'Standard' }; line = ('licensed, Windows Server 2022 Standard (ServerStandard), Volume:MAK, activated, key ...ABCDE') } }
+  $script:mockKey = 'ABCDE'
+  function Get-YcLicenceResult { param($Area, $Reason, $State) @{ fields = [ordered]@{ licensed = $true; keyLast5 = $script:mockKey; winEdition = 'Standard'; keySource = 'yallacloud' }; line = ('licensed, Windows Server 2022 Standard (ServerStandard), Volume:MAK, activated, key ...' + $script:mockKey) } }
   Send-YcMilestone -Area 'license' -State 'ok' -Err ('ProductKey ' + $fullW + ' used')
   Send-YcMilestone -Area 'license' -State 'ok' -Err ''
   T 'ntfy: one message per licence result (a re-run with the same result sends nothing)' ($script:ntfySent.Count -eq 1 -and $script:ntfySent[0] -like 'WINDOWS LICENSED - *') ($script:ntfySent -join '; ')
   Send-YcMilestone -Area 'license' -State 'failed' -Err 'exit 4: activation error'
   T 'ntfy: a changed result is sent'                    ($script:ntfySent.Count -eq 2)
+  Send-YcMilestone -Area 'license' -State 'ok' -Err ''
+  $script:mockKey = 'KLMNO'
+  Send-YcMilestone -Area 'license' -State 'ok' -Err ''
+  T 'ntfy: a key swap with the same result is news (customkey after ours, 2.5.4)' ($script:ntfySent.Count -eq 4) ($script:ntfySent -join '; ')
+  Send-YcMilestone -Area 'license' -State 'trial' -Err ''
+  T 'ntfy: trial is a licence result of its own'        ($script:ntfySent.Count -eq 5 -and $script:ntfySent[4] -like 'WINDOWS TRIAL - *') ($script:ntfySent[-1])
   $jt = [IO.File]::ReadAllText($script:YcJournalFile)
   T 'journal: carries the licence line'                 ($jt -match 'key \.\.\.ABCDE')
   T 'journal: the full key appears NOWHERE'             (-not $jt.Contains($fullW) -and -not $jt.Contains($fullS) -and -not $jt.Contains('AAAAA-BBBBB'))

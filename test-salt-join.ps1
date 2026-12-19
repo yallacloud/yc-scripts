@@ -184,7 +184,7 @@ T 'the join exit code is recorded'                      ($src.IndexOf('$st.joinE
 
 Write-Host ''
 Write-Host '=== 9b. the retry task join.ps1 registers is EXPECTED, not foreign ===' -ForegroundColor Cyan
-T "'YallaCloud Salt Join' is in OurTaskNames" ($src -match "'YallaCloud Salt Join'\)") ''
+T "'YallaCloud Salt Join' is in OurTaskNames" ($src -match "'YallaCloud Salt Join'[,)]") ''
 T 'so VERIFY cannot flag it as a task we did not create' ($src -match 'self-healing task') ''
 T 'and the phase reports that the VM retries itself'     ($src -match 'does not need a second visit') ''
 

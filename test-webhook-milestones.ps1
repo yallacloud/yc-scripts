@@ -112,6 +112,7 @@ foreach ($pair in @(@($adopt, 'Get-AdoptPhaseHook'), @($prem, 'Get-PremigSlug'),
 }
 $h = Get-AdoptPhaseHook -Phase 'SALT' -Rc 0 -Action 'joined';        T 'adopt SALT joined -> vm.salt.joined'      ($h.area -eq 'salt' -and $h.state -eq 'joined')
 $h = Get-AdoptPhaseHook -Phase 'SALT' -Rc 3 -Action 'waiting';       T 'adopt SALT waiting -> vm.salt.waiting'    ($h.state -eq 'waiting')
+$h = Get-AdoptPhaseHook -Phase 'SALT' -Rc 3 -Action 'started';       T 'adopt SALT started (no answer yet) -> vm.salt.waiting, not joined' ($h.state -eq 'waiting')
 $h = Get-AdoptPhaseHook -Phase 'SALT' -Rc 0 -Action 'skipped';       T 'adopt SALT skipped -> nothing'            ($null -eq $h)
 $h = Get-AdoptPhaseHook -Phase 'ACRONIS' -Rc 0 -Action 'skipped-not-requested'; T 'adopt ACRONIS not requested -> nothing' ($null -eq $h)
 $h = Get-AdoptPhaseHook -Phase 'ACRONIS' -Rc 3 -Action 'timeout';    T 'adopt ACRONIS timeout -> failed'          ($h.area -eq 'acronis' -and $h.state -eq 'failed')
